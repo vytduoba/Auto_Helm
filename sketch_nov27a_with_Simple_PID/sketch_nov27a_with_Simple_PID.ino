@@ -1,0 +1,547 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <math.h>
+
+LiquidCrystal_I2C lcd(0x27, 20, 4);
+
+// ============================================================================
+// IMU (WT901C-485 Modbus)
+// ============================================================================
+const byte SLAVE_ADDR = 0x50;
+const byte FUNC_READ  = 0x03;
+
+const uint16_t START_REG = 0x0034;
+const uint16_t REG_COUNT = 0x000C;
+
+#define RETX_CTRL 30 // Data direction control for RS485 chip (LOW=listen, HIGH=send)
+
+byte modbusFrame[29];
+bool frameReady = false;
+
+// Decoded IMU values
+float roll = 0.0, pitch = 0.0, yaw = 0.0;
+float gyroZ = 0.0;
+
+// ============================================================================
+// AUTOPILOT & PID STEERING CONFIGURATION
+// ============================================================================
+bool autoMode = false;          // false = STANDBY, true = AUTO
+int desiredMheading = 0;        // Target magnetic heading (0 - 359 deg)
+
+// PID Gains (Start conservative for dock/sea trials)
+float Kp = 1.5;                 // Proportional gain (deg rudder per deg heading error)
+float Ki = 0.05;                // Integral learning rate (deg/sec per deg error)
+float Kd = 0.4;                 // Rate-of-turn damping (deg rudder per deg/s gyroZ)
+
+const float HEADING_DEADBAND = 2.5; // Ignore wave yaw jitter within +/- 2.5 deg
+const float MAX_BIAS_DEG     = 15.0; // Anti-windup cap on learned weather-helm trim
+float learnedBias = 0.0;            // Persistent trim offset (in degrees)
+
+// ============================================================================
+// ACTUATOR FEEDBACK & DEGREE-TO-ADC CALIBRATION
+// ============================================================================
+const int   raw_retract    = 983;   // Fully retracted raw ADC (~4.85V)
+const int   raw_extend     = 736;   // Fully extended raw ADC (~3.59V)
+const int   raw_center     = 850;   // Midships / neutral rudder ADC value
+
+const float ADC_PER_DEGREE = 3.5;   // ~114 ADC units / ~32 deg max rudder throw
+// Set to -1 if extending (lower ADC) steers Starboard; +1 if retracting steers Starboard
+const int   STEER_DIR      = -1;    
+
+int extension_delta      = 10;      // Manual jog step in ADC units
+int ADC_smoothing_count  = 5;       // Average over this many valid samples
+
+// Non-blocking actuator target state
+int  targetActuatorADC   = raw_center;
+bool actuatorMoving      = false;
+int  moveDirection       = 0;       // -1 = extending, +1 = retracting, 0 = stopped
+
+// ============================================================================
+// BUTTONS (74HC165 via inverted Q7_bar)
+// ============================================================================
+#define PIN_PL  22
+#define PIN_CP  23
+#define PIN_Q7  24
+
+// ============================================================================
+// ACTUATOR + MOTOR DRIVER (IBT-2)
+// ============================================================================
+const int FEEDBACK_PIN = A10;
+const int RPWM         = 44;
+const int LPWM         = 45;
+
+// ============================================================================
+// ACTUATOR FEEDBACK & NON-BLOCKING MOTOR CONTROL
+// ============================================================================
+int getSmoothedADC(int numReadings) {
+  long sum = 0;
+  int validCount = 0;
+  int calculatedADC = 0;
+
+  for (int i = 0; i < numReadings; i++) {
+    int reading = analogRead(FEEDBACK_PIN);
+    if (reading >= raw_extend && reading <= raw_retract) {
+      sum += reading;
+      validCount++;
+    }
+    delayMicroseconds(50);
+  }
+
+  if (validCount > 0) {
+    calculatedADC = sum / validCount;
+  } else {
+    calculatedADC = raw_retract + extension_delta;
+  }
+
+  if (calculatedADC > raw_retract) calculatedADC = raw_retract - 2;
+  if (calculatedADC < raw_extend)  calculatedADC = raw_extend + 2;
+
+  return calculatedADC;
+}
+
+void motorStop() {
+  analogWrite(RPWM, 0);
+  analogWrite(LPWM, 0);
+  actuatorMoving = false;
+  moveDirection = 0;
+}
+
+// Sets a new target ADC position without blocking loop()
+void setActuatorTarget(int newTargetADC) {
+  targetActuatorADC = constrain(newTargetADC, raw_extend, raw_retract);
+}
+
+// Called every loop() iteration to drive the motor smoothly to targetActuatorADC
+void updateActuatorNonBlocking() {
+  int currentADC = getSmoothedADC(ADC_smoothing_count);
+  int diff = targetActuatorADC - currentADC;
+
+  // Hard limit protection
+  if (currentADC <= raw_extend && diff < 0) {
+    motorStop();
+    return;
+  }
+  if (currentADC >= raw_retract && diff > 0) {
+    motorStop();
+    return;
+  }
+
+  // Stop inside +/- 2 ADC deadband to prevent hunting/chatter
+  if (abs(diff) <= 2) {
+    if (actuatorMoving) {
+      motorStop();
+    }
+    return;
+  }
+
+  // Proportional speed ramping near target (110 min PWM to overcome stiction, 200 max)
+  int speed = constrain(abs(diff) * 8, 110, 200);
+
+  if (diff < 0) {
+    // Need ADC to decrease -> Extend
+    if (moveDirection == 1) {
+      // Brief pause if reversing direction immediately
+      motorStop();
+      return;
+    }
+    analogWrite(LPWM, 0);
+    analogWrite(RPWM, speed);
+    actuatorMoving = true;
+    moveDirection = -1;
+  } else {
+    // Need ADC to increase -> Retract
+    if (moveDirection == -1) {
+      motorStop();
+      return;
+    }
+    analogWrite(RPWM, 0);
+    analogWrite(LPWM, speed);
+    actuatorMoving = true;
+    moveDirection = 1;
+  }
+}
+
+// Converts rudder correction in degrees into a clamped target ADC value
+int correctionDegToADC(float correctionDeg) {
+  int adcOffset = round(correctionDeg * ADC_PER_DEGREE * STEER_DIR);
+  int targetADC = raw_center + adcOffset;
+  return constrain(targetADC, raw_extend, raw_retract);
+}
+
+// ============================================================================
+// CLOSED-LOOP AUTOPILOT CONTROLLER
+// ============================================================================
+void updateAutopilot() {
+  static unsigned long lastPidTime = 0;
+  unsigned long now = millis();
+
+  // Run steering calculation at ~10 Hz (every 100 ms) for stable dt and motor life
+  if (now - lastPidTime < 100) {
+    return;
+  }
+  float dt = (now - lastPidTime) / 1000.0;
+  if (dt > 0.5) dt = 0.1; // Guard against first-run or I2C recovery spikes
+  lastPidTime = now;
+
+  if (!autoMode) {
+    return;
+  }
+
+  // 1. Shortest-path heading error in [-180, +180]
+  // Positive error = boat is to port of desired heading -> needs starboard rudder
+  float error = (float)desiredMheading - yaw;
+  if (error > 180.0)  error -= 360.0;
+  if (error < -180.0) error += 360.0;
+
+  // 2. Learning bias accumulator (compensates for persistent weather helm / leeway)
+  if (abs(error) > 1.0) {
+    learnedBias += error * Ki * dt;
+    learnedBias = constrain(learnedBias, -MAX_BIAS_DEG, MAX_BIAS_DEG);
+  }
+
+  // 3. Proportional + Bias + Rate-of-Turn (gyroZ) damping
+  float correction = 0.0;
+  if (abs(error) > HEADING_DEADBAND) {
+    // Note: Check sign of gyroZ on your mount; if boat swings starboard (+gyroZ),
+    // damping opposes the swing (- Kd * gyroZ)
+    correction = (error * Kp) + learnedBias - (gyroZ * Kd);
+  } else {
+    // Inside heading deadband: hold learned weather-helm trim and damp yaw rate
+    correction = learnedBias - (gyroZ * Kd);
+  }
+
+  // 4. Convert degrees to ADC and update non-blocking actuator target
+  int newTarget = correctionDegToADC(correction);
+  setActuatorTarget(newTarget);
+}
+
+// ============================================================================
+// SETUP
+// ============================================================================
+void setup() {
+  delay(1500); // Allow WT901C-485 IMU to boot and stabilize
+
+  pinMode(RETX_CTRL, OUTPUT);
+  digitalWrite(RETX_CTRL, LOW);
+
+  Serial1.begin(9600);
+
+  // LCD & I2C Freeze Protection
+  lcd.init();
+  lcd.backlight();
+  Wire.setWireTimeout(3000, true); // 3ms timeout + auto-reset TWI on loose wire
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("System Startup...");
+
+  // Buttons (74HC165)
+  pinMode(PIN_PL, OUTPUT);
+  pinMode(PIN_CP, OUTPUT);
+  pinMode(PIN_Q7, INPUT);
+
+  // Actuator + Motor Driver
+  pinMode(RPWM, OUTPUT);
+  pinMode(LPWM, OUTPUT);
+  pinMode(FEEDBACK_PIN, INPUT);
+  motorStop();
+
+  // Non-blocking startup centering (with 4-second safety timeout)
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Centering rudder...");
+  setActuatorTarget(raw_center);
+
+  unsigned long centerStart = millis();
+  while (millis() - centerStart < 4000) {
+    updateActuatorNonBlocking();
+    if (!actuatorMoving && abs(getSmoothedADC(ADC_smoothing_count) - raw_center) <= 2) {
+      break;
+    }
+    delay(10);
+  }
+  motorStop();
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Ready (STANDBY)");
+  delay(800);
+  lcd.clear();
+}
+
+// ============================================================================
+// MAIN LOOP (Completely Non-Blocking)
+// ============================================================================
+void loop() {
+  // 1. Poll IMU over Modbus
+  sendModbusRequest();
+  delayMicroseconds(100);
+  frameReady = captureModbusFrame();
+  if (frameReady) {
+    decodeFrame();
+  }
+
+  // 2. Check buttons & handle mode / manual commands
+  handleButtons();
+
+  // 3. Compute autopilot steering correction (if in AUTO mode)
+  updateAutopilot();
+
+  // 4. Drive actuator toward targetActuatorADC in small non-blocking slices
+  updateActuatorNonBlocking();
+
+  // 5. Refresh HUD display (throttled so I2C doesn't bottleneck loop speed)
+  updateLCD();
+}
+
+// ============================================================================
+// BUTTON HANDLING
+// ============================================================================
+void handleButtons() {
+  uint8_t b = readButtons();
+  const char* label = decodeButton(b);
+
+  static unsigned long lastButtonPressTime = 0;
+  static const char* lastLabel = "NONE";
+
+  // Edge-triggered actions (fire once per press with 250ms debounce)
+  if (strcmp(label, "NONE") != 0 && (millis() - lastButtonPressTime > 250)) {
+    lastButtonPressTime = millis();
+
+    // 1_1: Toggle AUTO / STANDBY
+    if (strcmp(label, "1_1") == 0) {
+      autoMode = !autoMode;
+      learnedBias = 0.0; // Clear old weather-helm bias on mode switch
+      if (autoMode) {
+        desiredMheading = (int)round(yaw) % 360;
+      } else {
+        // Disengaging to STANDBY immediately halts rudder movement
+        setActuatorTarget(getSmoothedADC(ADC_smoothing_count));
+        motorStop();
+      }
+    }
+    // 1_2: Lock current magnetic heading as target
+    else if (strcmp(label, "1_2") == 0) {
+      desiredMheading = (int)round(yaw) % 360;
+      learnedBias = 0.0;
+    }
+    // 2_2: Extend actuator (STBY) OR +1 deg Starboard trim (AUTO)
+    else if (strcmp(label, "2_2") == 0) {
+      if (autoMode) {
+        desiredMheading = (desiredMheading + 1) % 360;
+      } else {
+        int currentADC = getSmoothedADC(ADC_smoothing_count);
+        setActuatorTarget(currentADC - extension_delta);
+      }
+    }
+    // 2_1: Retract actuator (STBY) OR -1 deg Port trim (AUTO)
+    else if (strcmp(label, "2_1") == 0) {
+      if (autoMode) {
+        desiredMheading = (desiredMheading + 359) % 360; // -1 deg with wrap
+      } else {
+        int currentADC = getSmoothedADC(ADC_smoothing_count);
+        setActuatorTarget(currentADC + extension_delta);
+      }
+    }
+    // 3_2: +10 deg Starboard course change (AUTO)
+    else if (strcmp(label, "3_2") == 0 && autoMode) {
+      desiredMheading = (desiredMheading + 10) % 360;
+      learnedBias = 0.0;
+    }
+    // 3_1: -10 deg Port course change (AUTO)
+    else if (strcmp(label, "3_1") == 0 && autoMode) {
+      desiredMheading = (desiredMheading + 350) % 360; // -10 deg with wrap
+      learnedBias = 0.0;
+    }
+    // 4_1: Manual LCD re-init
+    else if (strcmp(label, "4_1") == 0) {
+      lcd.init();
+      lcd.backlight();
+    }
+    // 4_2: Center rudder in STANDBY
+    else if (strcmp(label, "4_2") == 0 && !autoMode) {
+      setActuatorTarget(raw_center);
+    }
+  }
+
+  lastLabel = label;
+  
+}
+
+// ============================================================================
+// LCD UPDATE (Throttled to 5 Hz + I2C Timeout Auto-Recovery)
+// ============================================================================
+void updateLCD() {
+  static unsigned long lastLcdUpdate = 0;
+  if (millis() - lastLcdUpdate < 200) {
+    return; // Updating LCD 5 times/sec keeps loop() fast and responsive
+  }
+  lastLcdUpdate = millis();
+
+  // Auto-recover if a loose DuPont wire caused an I2C bus timeout
+  if (Wire.getWireTimeoutFlag()) {
+    Wire.clearWireTimeoutFlag();
+    lcd.init();
+    lcd.backlight();
+  }
+
+  // Row 0: Magnetic Bearing & Target Heading
+  lcd.setCursor(0, 0);
+  lcd.print("BRG:");
+  if (yaw < 100.0) lcd.print("0");
+  if (yaw < 10.0)  lcd.print("0");
+  lcd.print(yaw, 1);
+  lcd.print((char)223); // Degree symbol
+  lcd.print(" ");
+
+  lcd.setCursor(11, 0);
+  lcd.print(autoMode ? "AUTO>" : "STBY>");
+  if (desiredMheading < 100) lcd.print("0");
+  if (desiredMheading < 10)  lcd.print("0");
+  lcd.print(desiredMheading);
+
+  // Row 1: Rate of Turn & Learned Bias
+  lcd.setCursor(0, 1);
+  lcd.print("ROT:");
+  lcd.print(gyroZ, 1);
+  lcd.print(" B:");
+  lcd.print(learnedBias, 1);
+  lcd.print("    ");
+
+  // Row 2: Heel & Trim
+  lcd.setCursor(0, 2);
+  lcd.print("H:");
+  lcd.print(roll, 1);
+  lcd.print(" T:");
+  lcd.print(pitch, 1);
+  lcd.print("      ");
+
+  // Row 3: Current ADC vs Target ADC
+  int rawVal = getSmoothedADC(ADC_smoothing_count);
+  lcd.setCursor(0, 3);
+  lcd.print("ADC:");
+  lcd.print(rawVal);
+  lcd.print("->");
+  lcd.print(targetActuatorADC);
+  lcd.print("    ");
+}
+
+// ============================================================================
+// MODBUS REQUEST & CAPTURE
+// ============================================================================
+void sendModbusRequest() {
+  byte request[8];
+  request[0] = SLAVE_ADDR;
+  request[1] = FUNC_READ;
+  request[2] = highByte(START_REG);
+  request[3] = lowByte(START_REG);
+  request[4] = highByte(REG_COUNT);
+  request[5] = lowByte(REG_COUNT);
+
+  uint16_t crc = calculateCRC(request, 6);
+  request[6] = lowByte(crc);
+  request[7] = highByte(crc);
+
+  digitalWrite(RETX_CTRL, HIGH);
+  delayMicroseconds(100);
+
+  Serial1.write(request, 8);
+  Serial1.flush();
+  delayMicroseconds(100);
+
+  digitalWrite(RETX_CTRL, LOW);
+  delayMicroseconds(100);
+}
+
+bool captureModbusFrame() {
+  uint32_t startTime = millis();
+  const uint32_t timeout = 80;
+  int bytesRead = 0;
+
+  while ((millis() - startTime < timeout) && (bytesRead < 29)) {
+    if (Serial1.available()) {
+      modbusFrame[bytesRead++] = Serial1.read();
+    }
+  }
+
+  if (bytesRead != 29) return false;
+  if (modbusFrame[0] != SLAVE_ADDR || modbusFrame[1] != FUNC_READ) return false;
+
+  uint16_t receivedCRC = (modbusFrame[28] << 8) | modbusFrame[27];
+  if (calculateCRC(modbusFrame, 27) != receivedCRC) return false;
+
+  return true;
+}
+
+// ============================================================================
+// DECODE IMU FRAME
+// ============================================================================
+void decodeFrame() {
+  int16_t rawRoll  = (modbusFrame[21] << 8) | modbusFrame[22];
+  int16_t rawPitch = (modbusFrame[23] << 8) | modbusFrame[24];
+  int16_t rawYaw   = (modbusFrame[25] << 8) | modbusFrame[26];
+  int16_t rawGyroZ = (modbusFrame[13] << 8) | modbusFrame[14];
+
+  roll  = rawRoll  / 32768.0 * 180.0;
+  pitch = rawPitch / 32768.0 * 180.0;
+  yaw   = rawYaw   / 32768.0 * 180.0;
+
+  // Deviation correction
+  if (yaw < 0) {
+    yaw = yaw + 7.0 * sin(-PI * yaw / 180.0);
+  } else if (yaw > 0) {
+    yaw = yaw - 7.0 * sin(PI * yaw / 180.0);
+  }
+
+  // Convert to 0-360 clockwise magnetic north
+  if (yaw < 0) {
+    yaw = -yaw;
+  } else if (yaw > 0) {
+    yaw = 360.0 - yaw;
+  }
+
+  gyroZ = rawGyroZ / 32768.0 * 2000.0;
+}
+
+// ============================================================================
+// CRC & 74HC165 BUTTONS
+// ============================================================================
+uint16_t calculateCRC(byte *buf, int len) {
+  uint16_t crc = 0xFFFF;
+  for (int pos = 0; pos < len; pos++) {
+    crc ^= buf[pos];
+    for (int i = 0; i < 8; i++) {
+      if (crc & 1) crc = (crc >> 1) ^ 0xA001;
+      else crc >>= 1;
+    }
+  }
+  return crc;
+}
+
+uint8_t readButtons() {
+  digitalWrite(PIN_PL, LOW);
+  delayMicroseconds(5);
+  digitalWrite(PIN_PL, HIGH);
+
+  uint8_t value = 0;
+  for (int i = 0; i < 8; i++) {
+    value <<= 1;
+    value |= digitalRead(PIN_Q7);
+    digitalWrite(PIN_CP, HIGH);
+    digitalWrite(PIN_CP, LOW);
+  }
+  return value;
+}
+
+const char* decodeButton(uint8_t b) {
+  if (b == 0x00) return "NONE";
+  if (b & 0b00000001) return "1_1"; // R_L
+  if (b & 0b00000010) return "2_1"; // Y_L
+  if (b & 0b00000100) return "3_1"; // G_L
+  if (b & 0b00001000) return "4_1"; // B_L
+  if (b & 0b00010000) return "4_2"; // B_R
+  if (b & 0b00100000) return "3_2"; // G_R
+  if (b & 0b01000000) return "2_2"; // Y_R
+  if (b & 0b10000000) return "1_2"; // R_R
+  return "NONE";
+}

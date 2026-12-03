@@ -1,0 +1,23 @@
+# Existing independent Git repositories
+/AutoHelm_WT901C485/
+/Autohelm/
+
+# Microsoft Office temporary files
+~$*
+*.tmp
+
+# Windows system files
+Thumbs.db
+Desktop.ini
+
+# Arduino compilation outputs
+build/
+*.hex
+*.elf
+*.o
+
+# Software installation executables
+*.exe
+*.msi
+
+
